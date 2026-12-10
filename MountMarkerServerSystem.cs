@@ -1,0 +1,192 @@
+using System;
+using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Entities;
+using Unity.Mathematics;
+using Unity.Transforms;
+using UnityEngine;
+
+// Keeps exactly one vanilla map-marker entity per claimed mount. The game saves and replicates
+// markers at any distance, so a mount stays on the map after it is unloaded (last known position).
+[WorldSystemFilter(WorldSystemFilterFlags.ServerSimulation)]
+[UpdateInGroup(typeof(SimulationSystemGroup))]
+public partial class MountMarkerServerSystem : PugSimulationSystemBase
+{
+    private const double TickSeconds = 0.25;
+    private const float MatchRadiusSq = 30f * 30f;   // a marker this close to a same-owner/type mount is that mount's
+    private const float PlayerNearSq = 40f * 40f;    // players this close load every mount, so a missing mount is really gone
+    private const int StaleTicks = 40;               // ~10 s of being unmatched near a player before a marker is destroyed
+
+    private struct MountInfo { public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched; }
+    private struct MarkerInfo { public Entity Entity; public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched; }
+    private struct Pair { public int Mount, Marker; public float D2; }
+
+    private EntityQuery _dbQuery, _mountQuery, _markerQuery, _playerQuery;
+    private double _nextRun, _nextStatus;
+    private readonly Dictionary<Entity, int> _unmatchedTicks = new Dictionary<Entity, int>();
+    private bool _failedLogged;
+
+    protected override void OnCreate()
+    {
+        base.OnCreate();
+        Debug.Log(ShowMountsOnMapMod.Tag + "server system created");
+        _dbQuery = GetEntityQuery(ComponentType.ReadOnly<PugDatabase.DatabaseBankCD>());
+        _mountQuery = GetEntityQuery(new EntityQueryDesc
+        {
+            All = new[]
+            {
+                ComponentType.ReadOnly<MountCD>(), ComponentType.ReadOnly<ClaimedByPlayerGuidCD>(),
+                ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<ObjectDataCD>()
+            },
+            Options = EntityQueryOptions.IncludeDisabledEntities
+        });
+        _markerQuery = GetEntityQuery(new EntityQueryDesc
+        {
+            All = new[]
+            {
+                ComponentType.ReadOnly<MapMarkerCustomDataCD>(), ComponentType.ReadOnly<NameCD>(),
+                ComponentType.ReadOnly<LocalTransform>()
+            },
+            Options = EntityQueryOptions.IncludeDisabledEntities
+        });
+        _playerQuery = GetEntityQuery(ComponentType.ReadOnly<PlayerGhost>(), ComponentType.ReadOnly<LocalTransform>());
+    }
+
+    protected override void OnUpdate()
+    {
+        var now = UnityEngine.Time.realtimeSinceStartupAsDouble;
+        if (now >= _nextRun)
+        {
+            _nextRun = now + TickSeconds;
+            try { Reconcile(); }
+            catch (Exception e)
+            {
+                if (!_failedLogged) { _failedLogged = true; Debug.Log(ShowMountsOnMapMod.Tag + "server reconcile failed: " + e); }
+            }
+        }
+        base.OnUpdate();
+    }
+
+    private void Reconcile()
+    {
+        var em = EntityManager;
+        var db = default(Unity.Entities.BlobAssetReference<PugDatabase.PugDatabaseBank>);
+        bool dbReady = _dbQuery.CalculateEntityCount() == 1;
+        if (dbReady) db = _dbQuery.GetSingleton<PugDatabase.DatabaseBankCD>().databaseBankBlob;
+        if (UnityEngine.Time.realtimeSinceStartupAsDouble >= _nextStatus)
+        {
+            _nextStatus = UnityEngine.Time.realtimeSinceStartupAsDouble + 15;
+            Debug.Log(ShowMountsOnMapMod.Tag + $"status: db={dbReady} mounts={_mountQuery.CalculateEntityCount()} markers={_markerQuery.CalculateEntityCount()}");
+        }
+        if (!dbReady) return;
+
+        var mounts = new List<MountInfo>();
+        using (var ents = _mountQuery.ToEntityArray(Allocator.Temp))
+        {
+            foreach (var e in ents)
+            {
+                var guid = em.GetComponentData<ClaimedByPlayerGuidCD>(e).playerGuid;
+                MountMarkerShared.EncodeGuid(guid, out var lo, out var hi);
+                if (lo == 0 && hi == 0) continue;
+                mounts.Add(new MountInfo
+                {
+                    Pos = em.GetComponentData<LocalTransform>(e).Position,
+                    Lo = lo, Hi = hi,
+                    ObjectId = (int)em.GetComponentData<ObjectDataCD>(e).objectID,
+                    Mode = em.HasComponent<MountCommandStateCD>(e) ? (int)em.GetComponentData<MountCommandStateCD>(e).commandedMountState : 0,
+                    Name = em.HasComponent<NameCD>(e) ? em.GetComponentData<NameCD>(e).Value.ToString() : ""
+                });
+            }
+        }
+
+        var markers = new List<MarkerInfo>();
+        using (var ents = _markerQuery.ToEntityArray(Allocator.Temp))
+        {
+            foreach (var e in ents)
+            {
+                var data = em.GetComponentData<MapMarkerCustomDataCD>(e);
+                if (data.variantIndex != MountMarkerShared.Magic) continue;
+                if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(e).Value.ToString(), out var objectId, out var mode, out var name)) continue;
+                markers.Add(new MarkerInfo
+                {
+                    Entity = e, Pos = em.GetComponentData<LocalTransform>(e).Position,
+                    Lo = data.iconAddress.lowBits, Hi = data.iconAddress.highBits,
+                    ObjectId = objectId, Mode = mode, Name = name
+                });
+            }
+        }
+
+        // Greedy nearest-first matching of mounts to existing markers (same owner and type, close by).
+        var pairs = new List<Pair>();
+        for (int i = 0; i < mounts.Count; i++)
+            for (int j = 0; j < markers.Count; j++)
+            {
+                var m = mounts[i]; var k = markers[j];
+                if (m.Lo != k.Lo || m.Hi != k.Hi || m.ObjectId != k.ObjectId) continue;
+                var d2 = Dist2(m.Pos, k.Pos);
+                if (d2 <= MatchRadiusSq) pairs.Add(new Pair { Mount = i, Marker = j, D2 = d2 });
+            }
+        pairs.Sort((a, b) => a.D2.CompareTo(b.D2));
+        foreach (var p in pairs)
+        {
+            var m = mounts[p.Mount]; var k = markers[p.Marker];
+            if (m.Matched || k.Matched) continue;
+            m.Matched = true; k.Matched = true;
+            mounts[p.Mount] = m; markers[p.Marker] = k;
+            UpdateMarker(em, k, m);
+        }
+
+        var ecb = CreateCommandBuffer();
+
+        // Mounts without a marker get one.
+        for (int i = 0; i < mounts.Count; i++)
+        {
+            var m = mounts[i];
+            if (m.Matched) continue;
+            var marker = EntityUtility.CreateEntity(ecb, m.Pos, ObjectID.MapMarker, 1, db, 0);
+            ecb.SetComponent(marker, new MapMarkerCustomDataCD { iconAddress = new DataBlockAddress(m.Lo, m.Hi), variantIndex = MountMarkerShared.Magic });
+            ecb.SetComponent(marker, new NameCD { Value = MountMarkerShared.EncodeName(m.ObjectId, m.Mode, m.Name) });
+            Debug.Log(ShowMountsOnMapMod.Tag + $"created marker for {MountMarkerShared.DisplayType(m.ObjectId)} at ({m.Pos.x:F0},{m.Pos.z:F0})");
+        }
+
+        // Markers without a mount: keep (mount is unloaded) unless a player is next to it and still no mount shows up.
+        var players = new List<float3>();
+        using (var pt = _playerQuery.ToComponentDataArray<LocalTransform>(Allocator.Temp))
+            foreach (var t in pt) players.Add(t.Position);
+
+        for (int j = 0; j < markers.Count; j++)
+        {
+            var k = markers[j];
+            if (k.Matched) { _unmatchedTicks.Remove(k.Entity); continue; }
+            bool playerNear = false;
+            foreach (var pp in players) if (Dist2(pp, k.Pos) <= PlayerNearSq) { playerNear = true; break; }
+            if (!playerNear) { _unmatchedTicks.Remove(k.Entity); continue; }
+            _unmatchedTicks.TryGetValue(k.Entity, out var n);
+            if (++n >= StaleTicks)
+            {
+                ecb.DestroyEntity(k.Entity);
+                _unmatchedTicks.Remove(k.Entity);
+                Debug.Log(ShowMountsOnMapMod.Tag + $"removed stale marker for {MountMarkerShared.DisplayType(k.ObjectId)}");
+            }
+            else _unmatchedTicks[k.Entity] = n;
+        }
+    }
+
+    private void UpdateMarker(EntityManager em, MarkerInfo k, MountInfo m)
+    {
+        if (Dist2(m.Pos, k.Pos) > 0.0625f)
+        {
+            var t = em.GetComponentData<LocalTransform>(k.Entity);
+            t.Position = m.Pos;
+            em.SetComponentData(k.Entity, t);
+        }
+        if (m.Mode != k.Mode || m.Name != k.Name)
+            em.SetComponentData(k.Entity, new NameCD { Value = MountMarkerShared.EncodeName(m.ObjectId, m.Mode, m.Name) });
+    }
+
+    private static float Dist2(float3 a, float3 b)
+    {
+        var dx = a.x - b.x; var dz = a.z - b.z;
+        return dx * dx + dz * dz;
+    }
+}

@@ -33,6 +33,16 @@ re-skins those markers as player dots (Harmony patches on the map UI) and fills 
   them within a second).
 - Tooltip text is English only.
 
+## Roadmap (v2)
+
+- Multiplayer test with 2 players (owner colors on remote clients, owner offline fallback).
+- The marker position is refreshed by the server 4x per second and replicated, so a ridden mount's
+  dot lags behind the player's own dot. Fix: when the mount is loaded on the client, draw the dot
+  at the mount's live position; and/or hide the dot while the local player is riding that mount
+  (it would sit under the player icon anyway).
+- Optional `+`-shaped icon (same mechanism as the death `x`: own mini/large map sprites, tinted by
+  the owner color) if the plain dot is too easy to confuse.
+
 ## Building from source
 
 1. Open the Core Keeper Mod SDK project (Unity 6000.0.x, with the Linux build support module).

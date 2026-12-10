@@ -129,3 +129,21 @@ public static class MountMarkerCreatePatch
         catch (Exception) { }
     }
 }
+
+// Draw mount dots smaller than player dots so the two are easy to tell apart.
+[HarmonyPatch(typeof(MapMarkerUIElement), "LateUpdate")]
+public static class MountMarkerSizePatch
+{
+    private const float Scale = 0.7f;
+
+    [HarmonyPostfix]
+    public static void Postfix(MapMarkerUIElement __instance)
+    {
+        try
+        {
+            if (!MountMarkerClient.IsOurs(__instance.mapMarkerEntity, out _)) return;
+            __instance.transform.localScale = new Vector3(Scale, Scale, 1f);
+        }
+        catch (Exception) { }
+    }
+}

@@ -18,7 +18,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
     private const int StaleTicks = 120;              // ~30 s of being unmatched near a player before a marker is destroyed
 
     private struct MountInfo { public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched, Loaded; public Entity Entity; }
-    private struct MarkerInfo { public Entity Entity; public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched; }
+    private struct MarkerInfo { public Entity Entity; public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Text; public bool Matched; }
     private struct Pair { public int Mount, Marker; public float D2; }
 
     private EntityQuery _mountAnyQuery, _dbQuery, _mountQuery, _markerQuery, _playerQuery;
@@ -103,18 +103,21 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
         }
 
         var markers = new List<MarkerInfo>();
+        var legacy = new List<Entity>();
         using (var ents = _markerQuery.ToEntityArray(Allocator.Temp))
         {
             foreach (var e in ents)
             {
                 var data = em.GetComponentData<MapMarkerCustomDataCD>(e);
+                if (data.variantIndex == MountMarkerShared.LegacyMagic) { legacy.Add(e); continue; }
                 if (data.variantIndex != MountMarkerShared.Magic) continue;
-                if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(e).Value.ToString(), out var objectId, out var mode, out var name)) continue;
+                var text = em.GetComponentData<NameCD>(e).Value.ToString();
+                if (!MountMarkerShared.TryDecodeName(text, out var objectId, out var mode, out var lo, out var hi, out _)) continue;
                 markers.Add(new MarkerInfo
                 {
                     Entity = e, Pos = em.GetComponentData<LocalTransform>(e).Position,
-                    Lo = data.iconAddress.lowBits, Hi = data.iconAddress.highBits,
-                    ObjectId = objectId, Mode = mode, Name = name
+                    Lo = lo, Hi = hi,
+                    ObjectId = objectId, Mode = mode, Text = text
                 });
             }
         }
@@ -124,6 +127,8 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
             foreach (var t in pt) players.Add(t.Position);
 
         var ecb = CreateCommandBuffer();
+        foreach (var e in legacy) ecb.DestroyEntity(e);
+        if (legacy.Count > 0) Debug.Log(ShowMountsOnMapMod.Tag + $"removed {legacy.Count} old format markers");
 
         // A mount that vanishes next to a player was not unloaded: it was picked up, stored or died.
         var alive = new HashSet<Entity>();
@@ -163,13 +168,14 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
         }
 
         // Mounts without a marker get one.
+        var hasIcon = TryGetIcon(out var icon);
         for (int i = 0; i < mounts.Count; i++)
         {
             var m = mounts[i];
-            if (m.Matched) continue;
+            if (m.Matched || !hasIcon) continue;
             var marker = EntityUtility.CreateEntity(ecb, m.Pos, ObjectID.MapMarker, 1, db, 0);
-            ecb.SetComponent(marker, new MapMarkerCustomDataCD { iconAddress = new DataBlockAddress(m.Lo, m.Hi), variantIndex = MountMarkerShared.Magic });
-            ecb.SetComponent(marker, new NameCD { Value = MountMarkerShared.EncodeName(m.ObjectId, m.Mode, m.Name) });
+            ecb.SetComponent(marker, new MapMarkerCustomDataCD { iconAddress = icon, variantIndex = MountMarkerShared.Magic });
+            ecb.SetComponent(marker, new NameCD { Value = MountMarkerShared.EncodeName(m.ObjectId, m.Mode, m.Lo, m.Hi, m.Name) });
             Debug.Log(ShowMountsOnMapMod.Tag + $"created marker for {MountMarkerShared.DisplayType(m.ObjectId)} at ({m.Pos.x:F0},{m.Pos.z:F0})");
         }
 
@@ -198,8 +204,18 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
             t.Position = m.Pos;
             em.SetComponentData(k.Entity, t);
         }
-        if (m.Mode != k.Mode || m.Name != k.Name)
-            em.SetComponentData(k.Entity, new NameCD { Value = MountMarkerShared.EncodeName(m.ObjectId, m.Mode, m.Name) });
+        var name = MountMarkerShared.EncodeName(m.ObjectId, m.Mode, m.Lo, m.Hi, m.Name);
+        if (name.ToString() != k.Text) em.SetComponentData(k.Entity, new NameCD { Value = name });
+    }
+
+    // Any real marker icon: without the mod our markers then look like ordinary user markers.
+    private static bool TryGetIcon(out DataBlockAddress address)
+    {
+        address = default;
+        var blocks = ScriptableData.GetDataBlocks<MapMarkerIconDataBlock>();
+        if (blocks == null || blocks.Count == 0) return false;
+        address = ScriptableData.GetPersistentAddress(blocks[0]);
+        return ScriptableData.TryGetDataBlock<MapMarkerIconDataBlock>(address, out _);
     }
 
     private static bool IsNear(List<float3> players, float3 pos)

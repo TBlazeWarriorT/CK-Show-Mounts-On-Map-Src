@@ -52,9 +52,8 @@ public partial class MountMarkerClientSystem : SystemBase
             int id = (int)EntityManager.GetComponentData<ObjectDataCD>(mounts[i]).objectID;
             for (int j = 0; j < markers.Count; j++)
             {
-                var addr = EntityManager.GetComponentData<MapMarkerCustomDataCD>(markers[j]).iconAddress;
-                if (addr.lowBits != lo || addr.highBits != hi) continue;
-                if (!MountMarkerShared.TryDecodeName(EntityManager.GetComponentData<NameCD>(markers[j]).Value.ToString(), out var objectId, out _, out _) || objectId != id) continue;
+                if (!MountMarkerShared.TryDecodeName(EntityManager.GetComponentData<NameCD>(markers[j]).Value.ToString(), out var objectId, out _, out var kLo, out var kHi, out _)
+                    || kLo != lo || kHi != hi || objectId != id) continue;
                 var kp = EntityManager.GetComponentData<LocalTransform>(markers[j]).Position;
                 var dx = mp.x - kp.x; var dz = mp.z - kp.z;
                 pairs.Add((dx * dx + dz * dz, i, j));
@@ -95,14 +94,14 @@ internal static class MountMarkerClient
     // The controller whose PlayerGuidCD matches the guid stored in the marker, or null if that player is not here.
     internal static PlayerController FindOwner(Entity marker, EntityManager em)
     {
-        var addr = em.GetComponentData<MapMarkerCustomDataCD>(marker).iconAddress;
+        if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(marker).Value.ToString(), out _, out _, out var ownerLo, out var ownerHi, out _)) return null;
         var players = Manager.main?.allPlayers;
         if (players == null) return null;
         foreach (var p in players)
         {
             if (p == null || !em.Exists(p.entity) || !em.HasComponent<PlayerGuidCD>(p.entity)) continue;
             MountMarkerShared.EncodeGuid(em.GetComponentData<PlayerGuidCD>(p.entity).Value, out var lo, out var hi);
-            if (lo == addr.lowBits && hi == addr.highBits) return p;
+            if (lo == ownerLo && hi == ownerHi) return p;
         }
         return null;
     }
@@ -133,7 +132,7 @@ public static class MountMarkerTitlePatch
         try
         {
             if (!MountMarkerClient.IsOurs(__instance.mapMarkerEntity, out var em)) return;
-            if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(__instance.mapMarkerEntity).Value.ToString(), out var objectId, out _, out var name)) return;
+            if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(__instance.mapMarkerEntity).Value.ToString(), out var objectId, out _, out _, out _, out var name)) return;
             __result = new TextAndFormatFields { text = string.IsNullOrEmpty(name) ? MountMarkerShared.DisplayType(objectId) : name, dontLocalize = true };
         }
         catch (Exception) { }
@@ -149,7 +148,7 @@ public static class MountMarkerDescriptionPatch
         try
         {
             if (!MountMarkerClient.IsOurs(__instance.mapMarkerEntity, out var em)) return;
-            if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(__instance.mapMarkerEntity).Value.ToString(), out var objectId, out var mode, out _)) return;
+            if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(__instance.mapMarkerEntity).Value.ToString(), out var objectId, out var mode, out _, out _, out _)) return;
             __result = new List<TextAndFormatFields>
             {
                 new TextAndFormatFields { text = "Type: " + MountMarkerShared.DisplayType(objectId), dontLocalize = true },

@@ -22,7 +22,8 @@ re-skins those markers as player dots (Harmony patches on the map UI) and fills 
 
 - Core Keeper 1.3.1.0 (built against that version).
 - The mod must be installed on the **server/host and on every client**. A client without the mod
-  would see the markers as broken user markers.
+  only sees ordinary map markers with odd names.
+- Uninstalling: the markers stay in the world save as ordinary map markers you can delete.
 
 ## Known limitations
 
@@ -40,6 +41,8 @@ re-skins those markers as player dots (Harmony patches on the map UI) and fills 
   dot lags behind the player's own dot. Fix: when the mount is loaded on the client, draw the dot
   at the mount's live position; and/or hide the dot while the local player is riding that mount
   (it would sit under the player icon anyway).
+- Keep last known positions in the mod's own file and draw the icons at runtime only, so nothing
+  is written to the world save.
 - Optional `+`-shaped icon (same mechanism as the death `x`: own mini/large map sprites, tinted by
   the owner color) if the plain dot is too easy to confuse.
 

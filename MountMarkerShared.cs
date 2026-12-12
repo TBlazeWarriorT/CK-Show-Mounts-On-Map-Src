@@ -2,12 +2,14 @@ using System;
 using Unity.Collections;
 using Unity.Entities;
 
-// Wire format of a mount marker, shared by server and client. Carried in the two components a
-// vanilla user marker already replicates: MapMarkerCustomDataCD (owner + magic) and NameCD (text).
+// Wire format of a mount marker. It is a valid vanilla user marker (real icon), so a save stays
+// healthy without the mod; our data rides in NameCD: "<mount name>|<objectId>.<mode>.<owner guid>".
 internal static class MountMarkerShared
 {
-    // variantIndex of MapMarkerCustomDataCD identifies our markers ("MOUN").
-    internal const int Magic = 0x4D4F554E;
+    // variantIndex identifies our markers ("MOUO"); the game clamps it when drawing.
+    internal const int Magic = 0x4D4F554F;
+    // Markers of the first dev format had an invalid icon: the server deletes them.
+    internal const int LegacyMagic = 0x4D4F554E;
 
     internal static void EncodeGuid(Hash128 guid, out long low, out long high)
     {
@@ -16,22 +18,42 @@ internal static class MountMarkerShared
         high = ((long)v.z << 32) | v.w;
     }
 
-    // NameCD text: "<objectId>|<mode>|<mount name>", truncated to fit FixedString64Bytes.
-    internal static FixedString64Bytes EncodeName(int objectId, int mode, string mountName)
+    // The mount name is shortened until everything fits in FixedString64Bytes.
+    internal static FixedString64Bytes EncodeName(int objectId, int mode, long low, long high, string mountName)
     {
-        var fs = new FixedString64Bytes();
-        fs.CopyFromTruncated(objectId + "|" + mode + "|" + mountName);
-        return fs;
+        var suffix = "|" + objectId + "." + mode + "." + low.ToString("x16") + high.ToString("x16");
+        var name = mountName;
+        while (true)
+        {
+            var fs = new FixedString64Bytes();
+            fs.CopyFromTruncated(name + suffix);
+            if (name.Length == 0 || fs.ToString() == name + suffix) return fs;
+            name = name.Substring(0, name.Length - 1);
+        }
     }
 
-    internal static bool TryDecodeName(string text, out int objectId, out int mode, out string mountName)
+    internal static bool TryDecodeName(string text, out int objectId, out int mode, out long low, out long high, out string mountName)
     {
-        objectId = 0; mode = 0; mountName = "";
-        var parts = text.Split(new[] { '|' }, 3);
-        if (parts.Length < 3) return false;
-        if (!int.TryParse(parts[0], out objectId)) return false;
-        if (!int.TryParse(parts[1], out mode)) return false;
-        mountName = parts[2];
+        objectId = 0; mode = 0; low = 0; high = 0; mountName = "";
+        var bar = text.LastIndexOf('|');
+        if (bar < 0) return false;
+        var parts = text.Substring(bar + 1).Split('.');
+        if (parts.Length != 3 || parts[2].Length != 32) return false;
+        if (!int.TryParse(parts[0], out objectId) || !int.TryParse(parts[1], out mode)) return false;
+        if (!TryParseHex(parts[2], 0, out low) || !TryParseHex(parts[2], 16, out high)) return false;
+        mountName = text.Substring(0, bar);
+        return true;
+    }
+
+    private static bool TryParseHex(string s, int start, out long value)
+    {
+        value = 0;
+        for (int i = start; i < start + 16; i++)
+        {
+            int d = "0123456789abcdef".IndexOf(s[i]);
+            if (d < 0) return false;
+            value = (value << 4) | (uint)d;
+        }
         return true;
     }
 

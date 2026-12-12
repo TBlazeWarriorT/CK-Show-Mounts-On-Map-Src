@@ -15,13 +15,13 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
     private const double TickSeconds = 0.25;
     private const float MatchRadiusSq = 30f * 30f;   // a marker this close to a same-owner/type mount is that mount's
     private const float PlayerNearSq = 40f * 40f;    // players this close load every mount, so a missing mount is really gone
-    private const int StaleTicks = 40;               // ~10 s of being unmatched near a player before a marker is destroyed
+    private const int StaleTicks = 120;              // ~30 s of being unmatched near a player before a marker is destroyed
 
-    private struct MountInfo { public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched; }
+    private struct MountInfo { public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched, Loaded; }
     private struct MarkerInfo { public Entity Entity; public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched; }
     private struct Pair { public int Mount, Marker; public float D2; }
 
-    private EntityQuery _dbQuery, _mountQuery, _markerQuery, _playerQuery;
+    private EntityQuery _mountAnyQuery, _dbQuery, _mountQuery, _markerQuery, _playerQuery;
     private double _nextRun, _nextStatus;
     private readonly Dictionary<Entity, int> _unmatchedTicks = new Dictionary<Entity, int>();
     private bool _failedLogged;
@@ -30,6 +30,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
     {
         base.OnCreate();
         Debug.Log(ShowMountsOnMapMod.Tag + "server system created");
+        _mountAnyQuery = GetEntityQuery(new EntityQueryDesc { All = new[] { ComponentType.ReadOnly<MountCD>() }, Options = EntityQueryOptions.IncludeDisabledEntities });
         _dbQuery = GetEntityQuery(ComponentType.ReadOnly<PugDatabase.DatabaseBankCD>());
         _mountQuery = GetEntityQuery(new EntityQueryDesc
         {
@@ -76,7 +77,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
         if (UnityEngine.Time.realtimeSinceStartupAsDouble >= _nextStatus)
         {
             _nextStatus = UnityEngine.Time.realtimeSinceStartupAsDouble + 15;
-            Debug.Log(ShowMountsOnMapMod.Tag + $"status: db={dbReady} mounts={_mountQuery.CalculateEntityCount()} markers={_markerQuery.CalculateEntityCount()}");
+            Debug.Log(ShowMountsOnMapMod.Tag + $"status: db={dbReady} mounts={_mountQuery.CalculateEntityCount()} markers={_markerQuery.CalculateEntityCount()} mountCDany={_mountAnyQuery.CalculateEntityCount()}");
         }
         if (!dbReady) return;
 
@@ -91,7 +92,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
                 mounts.Add(new MountInfo
                 {
                     Pos = em.GetComponentData<LocalTransform>(e).Position,
-                    Lo = lo, Hi = hi,
+                    Lo = lo, Hi = hi, Loaded = !em.HasComponent<Disabled>(e),
                     ObjectId = (int)em.GetComponentData<ObjectDataCD>(e).objectID,
                     Mode = em.HasComponent<MountCommandStateCD>(e) ? (int)em.GetComponentData<MountCommandStateCD>(e).commandedMountState : 0,
                     Name = em.HasComponent<NameCD>(e) ? em.GetComponentData<NameCD>(e).Value.ToString() : ""
@@ -116,7 +117,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
             }
         }
 
-        // Greedy nearest-first matching of mounts to existing markers (same owner and type, close by).
+        // Greedy nearest-first matching (same owner and type). A loaded mount may claim a marker at any distance.
         var pairs = new List<Pair>();
         for (int i = 0; i < mounts.Count; i++)
             for (int j = 0; j < markers.Count; j++)
@@ -124,7 +125,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
                 var m = mounts[i]; var k = markers[j];
                 if (m.Lo != k.Lo || m.Hi != k.Hi || m.ObjectId != k.ObjectId) continue;
                 var d2 = Dist2(m.Pos, k.Pos);
-                if (d2 <= MatchRadiusSq) pairs.Add(new Pair { Mount = i, Marker = j, D2 = d2 });
+                if (d2 <= MatchRadiusSq || m.Loaded) pairs.Add(new Pair { Mount = i, Marker = j, D2 = d2 });
             }
         pairs.Sort((a, b) => a.D2.CompareTo(b.D2));
         foreach (var p in pairs)

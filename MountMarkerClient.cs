@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using HarmonyLib;
 using Unity.Collections;
 using Unity.Entities;
+using Unity.Transforms;
 using UnityEngine;
 
 // Client: turn our markers into vanilla "player" markers (dot, tinted by the owner) and fix the tooltip.
@@ -13,30 +14,74 @@ using UnityEngine;
 [UpdateInGroup(typeof(PresentationSystemGroup))]
 public partial class MountMarkerClientSystem : SystemBase
 {
-    private EntityQuery _query;
+    private EntityQuery _query, _mountQuery;
 
     protected override void OnCreate()
     {
         Debug.Log(ShowMountsOnMapMod.Tag + "client system created");
-        _query = GetEntityQuery(ComponentType.ReadWrite<MapMarkerCD>(), ComponentType.ReadOnly<MapMarkerCustomDataCD>());
+        _query = GetEntityQuery(ComponentType.ReadWrite<MapMarkerCD>(), ComponentType.ReadOnly<MapMarkerCustomDataCD>(), ComponentType.ReadWrite<LocalTransform>());
+        _mountQuery = GetEntityQuery(ComponentType.ReadOnly<MountCD>(), ComponentType.ReadOnly<ClaimedByPlayerGuidCD>(),
+            ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>());
     }
 
     protected override void OnUpdate()
     {
+        MountMarkerClient.Hidden.Clear();
         using var ents = _query.ToEntityArray(Allocator.Temp);
+        var markers = new List<Entity>();
         foreach (var e in ents)
         {
             if (EntityManager.GetComponentData<MapMarkerCustomDataCD>(e).variantIndex != MountMarkerShared.Magic) continue;
             var marker = EntityManager.GetComponentData<MapMarkerCD>(e);
-            if (marker.mapMarkerType == MapMarkerType.Player) continue;
-            marker.mapMarkerType = MapMarkerType.Player;
-            EntityManager.SetComponentData(e, marker);
+            if (marker.mapMarkerType != MapMarkerType.Player)
+            {
+                marker.mapMarkerType = MapMarkerType.Player;
+                EntityManager.SetComponentData(e, marker);
+            }
+            markers.Add(e);
+        }
+        if (markers.Count == 0) return;
+
+        // Mounts this client has loaded know their exact position: they override the server's marker.
+        using var mounts = _mountQuery.ToEntityArray(Allocator.Temp);
+        var pairs = new List<(float d2, int m, int k)>();
+        for (int i = 0; i < mounts.Length; i++)
+        {
+            var mp = EntityManager.GetComponentData<LocalTransform>(mounts[i]).Position;
+            MountMarkerShared.EncodeGuid(EntityManager.GetComponentData<ClaimedByPlayerGuidCD>(mounts[i]).playerGuid, out var lo, out var hi);
+            int id = (int)EntityManager.GetComponentData<ObjectDataCD>(mounts[i]).objectID;
+            for (int j = 0; j < markers.Count; j++)
+            {
+                var addr = EntityManager.GetComponentData<MapMarkerCustomDataCD>(markers[j]).iconAddress;
+                if (addr.lowBits != lo || addr.highBits != hi) continue;
+                if (!MountMarkerShared.TryDecodeName(EntityManager.GetComponentData<NameCD>(markers[j]).Value.ToString(), out var objectId, out _, out _) || objectId != id) continue;
+                var kp = EntityManager.GetComponentData<LocalTransform>(markers[j]).Position;
+                var dx = mp.x - kp.x; var dz = mp.z - kp.z;
+                pairs.Add((dx * dx + dz * dz, i, j));
+            }
+        }
+        pairs.Sort((a, b) => a.d2.CompareTo(b.d2));
+        var usedM = new HashSet<int>(); var usedK = new HashSet<int>();
+        foreach (var (_, i, j) in pairs)
+        {
+            if (usedM.Contains(i) || usedK.Contains(j)) continue;
+            usedM.Add(i); usedK.Add(j);
+            var t = EntityManager.GetComponentData<LocalTransform>(markers[j]);
+            t.Position = EntityManager.GetComponentData<LocalTransform>(mounts[i]).Position;
+            EntityManager.SetComponentData(markers[j], t);
+            // A ridden mount sits under its rider's own icon.
+            if (EntityManager.HasComponent<ControlledByOtherEntityCD>(mounts[i])
+                && EntityManager.GetComponentData<ControlledByOtherEntityCD>(mounts[i]).controlledByEntity != Entity.Null)
+                MountMarkerClient.Hidden.Add(markers[j]);
         }
     }
 }
 
 internal static class MountMarkerClient
 {
+    // Markers (this frame) whose mount is being ridden: not drawn.
+    internal static readonly HashSet<Entity> Hidden = new HashSet<Entity>();
+
     internal static bool IsOurs(Entity entity, out EntityManager em)
     {
         em = default;
@@ -142,7 +187,8 @@ public static class MountMarkerSizePatch
         try
         {
             if (!MountMarkerClient.IsOurs(__instance.mapMarkerEntity, out _)) return;
-            __instance.transform.localScale = new Vector3(Scale, Scale, 1f);
+            var s = MountMarkerClient.Hidden.Contains(__instance.mapMarkerEntity) ? 0f : Scale;
+            __instance.transform.localScale = new Vector3(s, s, 1f);
         }
         catch (Exception) { }
     }

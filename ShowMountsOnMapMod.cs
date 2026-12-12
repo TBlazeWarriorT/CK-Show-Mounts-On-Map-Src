@@ -1,8 +1,8 @@
 using PugMod;
 using UnityEngine;
 
-// Mod entry point. The work is done by MountMarkerServerSystem (creates/updates one map marker per
-// claimed mount) and MountMarkerClientSystem + MountMarkerClientPatches (draw it as a player dot).
+// Mod entry point. The work is done by MountMarkerServerSystem (one in-memory map marker per claimed mount)
+// and MountMarkerClientSystem + the Harmony patches in MountMarkerClient.cs (draw it as a player dot).
 public class ShowMountsOnMapMod : IMod
 {
     internal const string Tag = "[ShowMountsOnMap] ";

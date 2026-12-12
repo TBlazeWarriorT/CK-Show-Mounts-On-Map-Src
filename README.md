@@ -1,50 +1,51 @@
 # Show Mounts On Map (Core Keeper mod)
 
-> **Multiplayer is untested.** v1 was only tested in single player (which does run a separate
-> server and client internally). Treat multiplayer as experimental until reported otherwise.
+> **Multiplayer is untested.** v2 was tested in single player (which does run a separate server and
+> client internally). Multiplayer should work; reports are welcome.
 
 Shows every claimed mount (saddled animal) on the minimap and the big map, so you never lose your
 Raptor again.
 
 - Each mount is a small dot in its owner's color, drawn at 70% of the player dot size so it is
-  easy to tell apart from players.
-- Hovering a mount on the big map shows its name (or its type if unnamed), `Type` and `Mode`
-  (Stay / Follow).
-- Mounts stay on the map at their last known position, even when they are far away and unloaded.
+  easy to tell apart from players. If the owner is offline, the dot is gray.
+- Hovering a mount on the big map shows its name (or its type if unnamed), its type and its
+  command state (stay / follow / roam), using the game's own translated texts.
+- Mounts are shown at any distance, also when far away and unloaded, and right after loading the
+  world. A ridden mount is hidden under its rider; a mount that is picked up or dies leaves the map
+  within about 2 seconds.
 
 ## How it works
 
-The server keeps one vanilla map-marker entity per claimed mount. The game already saves markers
-and replicates them to clients at any distance, so no extra network code is needed. The client
-re-skins those markers as player dots (Harmony patches on the map UI) and fills in the tooltip.
+The server reads every claimed mount straight from the game: loaded mounts from the live world and
+unloaded ones from the game's serialization world, which holds the whole save in memory. For each
+mount it keeps one vanilla map-marker entity that is never saved (`DontSerializeCD`) and is placed
+far outside the world, so players without the mod never see it. The game replicates markers to
+clients at any distance, so no extra network code is needed. The client moves each marker to the
+real mount position, draws it as a player dot (Harmony patches on the map UI) and fills in the
+tooltip.
 
 ## Requirements
 
-- Core Keeper 1.3.1.0 (built against that version).
-- The mod must be installed on the **server/host and on every client**. A client without the mod
-  only sees ordinary map markers with odd names.
-- Uninstalling: the markers stay in the world save as ordinary map markers you can delete.
+- Core Keeper 1.3.1.2 (tested with that version).
+- No other mods needed.
+- Single player: just install it.
+- Multiplayer: the **server/host** needs the mod, and so does every player who wants to see the
+  markers. Players without the mod can join and see nothing different. A player with the mod on a
+  server without it sees no markers.
+- Nothing is written to the world save: the mod can be added or removed at any time.
 
 ## Known limitations
 
 - Multiplayer untested (see above).
-- If the owner is offline, the dot has no owner color.
-- A mount that was never loaded while the mod was active has no marker until a player gets close.
-- Markers count as map markers; the "remove all markers" button deletes them (the mod recreates
-  them within a second).
-- Tooltip text is English only.
+- Only claimed mounts are shown.
+- Far mounts are refreshed 4 times per second. When a mount loads or unloads, its dot may
+  disappear for up to about 2 seconds; right after loading the world, mounts near the spawn can
+  appear a few seconds late.
 
-## Roadmap (v2)
+## Roadmap
 
-- Multiplayer test with 2 players (owner colors on remote clients, owner offline fallback).
-- The marker position is refreshed by the server 4x per second and replicated, so a ridden mount's
-  dot lags behind the player's own dot. Fix: when the mount is loaded on the client, draw the dot
-  at the mount's live position; and/or hide the dot while the local player is riding that mount
-  (it would sit under the player icon anyway).
-- Keep last known positions in the mod's own file and draw the icons at runtime only, so nothing
-  is written to the world save.
-- Optional `+`-shaped icon (same mechanism as the death `x`: own mini/large map sprites, tinted by
-  the owner color) if the plain dot is too easy to confuse.
+- Multiplayer test with 2 players (owner colors on remote clients, players without the mod).
+- Optional server setting: also show mounts to players without the mod, as ordinary map markers.
 
 ## Building from source
 

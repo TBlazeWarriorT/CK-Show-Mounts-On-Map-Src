@@ -1,0 +1,6 @@
+This visual mod shows all mounts (cattle with saddle) as dots on the minimap, including Name, Type and Mode on the tooltip.
+
+Singleplayer: tested
+Multiplayer: should work, feedback welcome. Host/server must have the mod, only clients with the mod will see the marker(s).
+
+Visual-only: safe to add or remove at any time

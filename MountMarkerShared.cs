@@ -1,15 +1,20 @@
 using System;
 using Unity.Collections;
 using Unity.Entities;
+using Unity.Mathematics;
 
-// Wire format of a mount marker. It is a valid vanilla user marker (real icon), so a save stays
-// healthy without the mod; our data rides in NameCD: "<mount name>|<objectId>.<mode>.<owner guid>".
+// Wire format of a mount marker: a vanilla user marker that only exists in memory, placed far outside the
+// world (real position + Offset) so clients without the mod never see it. Data rides in NameCD:
+// "<mount name>|<objectId>.<mode>.<owner guid>".
 internal static class MountMarkerShared
 {
-    // variantIndex identifies our markers ("MOUO"); the game clamps it when drawing.
-    internal const int Magic = 0x4D4F554F;
-    // Markers of the first dev format had an invalid icon: the server deletes them.
-    internal const int LegacyMagic = 0x4D4F554E;
+    // variantIndex identifies our markers ("MOU2", unlike the saved dev format); the game clamps it when drawing.
+    internal const int Magic = 0x4D4F5532;
+    internal static readonly float3 Offset = new float3(100000f, 0f, 100000f);
+
+    internal static float3 ToWire(float3 pos) => pos + Offset;
+    // A wire position is always far out; anything else is already a world position.
+    internal static float3 FromWire(float3 pos) => pos.x > Offset.x * 0.5f ? pos - Offset : pos;
 
     internal static void EncodeGuid(Hash128 guid, out long low, out long high)
     {
@@ -55,29 +60,5 @@ internal static class MountMarkerShared
             value = (value << 4) | (uint)d;
         }
         return true;
-    }
-
-    // "RolyPolyMount" -> "Roly Poly".
-    internal static string DisplayType(int objectId)
-    {
-        var s = ((ObjectID)objectId).ToString();
-        if (s.EndsWith("Mount", StringComparison.Ordinal) && s.Length > 5) s = s.Substring(0, s.Length - 5);
-        var sb = new System.Text.StringBuilder();
-        for (int i = 0; i < s.Length; i++)
-        {
-            if (i > 0 && char.IsUpper(s[i]) && !char.IsUpper(s[i - 1])) sb.Append(' ');
-            sb.Append(s[i]);
-        }
-        return sb.ToString();
-    }
-
-    internal static string DisplayMode(int mode)
-    {
-        switch ((CommandedMountState)mode)
-        {
-            case CommandedMountState.Stay: return "Stay";
-            case CommandedMountState.Follow: return "Follow";
-            default: return "None";
-        }
     }
 }

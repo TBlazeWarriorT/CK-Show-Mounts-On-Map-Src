@@ -1,15 +1,17 @@
 using System;
 using System.Collections.Generic;
 using HarmonyLib;
+using PugMod;
 using Unity.Collections;
 using Unity.Entities;
+using Unity.Mathematics;
 using Unity.Transforms;
 using UnityEngine;
 
-// Client: turn our markers into vanilla "player" markers (dot, tinted by the owner) and fix the tooltip.
+// Client: draw our markers as vanilla "player" dots (tinted by the owner) at the real mount position.
 
-// MapMarkerCD is not replicated, so changing it locally is stable: the map then draws our marker
-// with the player-marker prefab instead of the user-marker one.
+// MapMarkerCD is not replicated, so changing it locally is stable: the map then draws our marker with the
+// player-marker prefab. The display position is computed here and applied when the map reads positions.
 [WorldSystemFilter(WorldSystemFilterFlags.ClientSimulation)]
 [UpdateInGroup(typeof(PresentationSystemGroup))]
 public partial class MountMarkerClientSystem : SystemBase
@@ -18,8 +20,7 @@ public partial class MountMarkerClientSystem : SystemBase
 
     protected override void OnCreate()
     {
-        Debug.Log(ShowMountsOnMapMod.Tag + "client system created");
-        _query = GetEntityQuery(ComponentType.ReadWrite<MapMarkerCD>(), ComponentType.ReadOnly<MapMarkerCustomDataCD>(), ComponentType.ReadWrite<LocalTransform>());
+        _query = GetEntityQuery(ComponentType.ReadWrite<MapMarkerCD>(), ComponentType.ReadOnly<MapMarkerCustomDataCD>(), ComponentType.ReadOnly<LocalTransform>());
         _mountQuery = GetEntityQuery(ComponentType.ReadOnly<MountCD>(), ComponentType.ReadOnly<ClaimedByPlayerGuidCD>(),
             ComponentType.ReadOnly<ObjectDataCD>(), ComponentType.ReadOnly<LocalTransform>());
     }
@@ -27,6 +28,7 @@ public partial class MountMarkerClientSystem : SystemBase
     protected override void OnUpdate()
     {
         MountMarkerClient.Hidden.Clear();
+        MountMarkerClient.Display.Clear();
         using var ents = _query.ToEntityArray(Allocator.Temp);
         var markers = new List<Entity>();
         foreach (var e in ents)
@@ -38,6 +40,7 @@ public partial class MountMarkerClientSystem : SystemBase
                 marker.mapMarkerType = MapMarkerType.Player;
                 EntityManager.SetComponentData(e, marker);
             }
+            MountMarkerClient.Display[e] = MountMarkerShared.FromWire(EntityManager.GetComponentData<LocalTransform>(e).Position);
             markers.Add(e);
         }
         if (markers.Count == 0) return;
@@ -54,7 +57,7 @@ public partial class MountMarkerClientSystem : SystemBase
             {
                 if (!MountMarkerShared.TryDecodeName(EntityManager.GetComponentData<NameCD>(markers[j]).Value.ToString(), out var objectId, out _, out var kLo, out var kHi, out _)
                     || kLo != lo || kHi != hi || objectId != id) continue;
-                var kp = EntityManager.GetComponentData<LocalTransform>(markers[j]).Position;
+                var kp = MountMarkerClient.Display[markers[j]];
                 var dx = mp.x - kp.x; var dz = mp.z - kp.z;
                 pairs.Add((dx * dx + dz * dz, i, j));
             }
@@ -65,9 +68,7 @@ public partial class MountMarkerClientSystem : SystemBase
         {
             if (usedM.Contains(i) || usedK.Contains(j)) continue;
             usedM.Add(i); usedK.Add(j);
-            var t = EntityManager.GetComponentData<LocalTransform>(markers[j]);
-            t.Position = EntityManager.GetComponentData<LocalTransform>(mounts[i]).Position;
-            EntityManager.SetComponentData(markers[j], t);
+            MountMarkerClient.Display[markers[j]] = EntityManager.GetComponentData<LocalTransform>(mounts[i]).Position;
             // A ridden mount sits under its rider's own icon.
             if (EntityManager.HasComponent<ControlledByOtherEntityCD>(mounts[i])
                 && EntityManager.GetComponentData<ControlledByOtherEntityCD>(mounts[i]).controlledByEntity != Entity.Null)
@@ -78,8 +79,30 @@ public partial class MountMarkerClientSystem : SystemBase
 
 internal static class MountMarkerClient
 {
-    // Markers (this frame) whose mount is being ridden: not drawn.
+    internal static readonly Color OfflineOwnerColor = new Color(0.6f, 0.6f, 0.6f, 1f);
+    // Per frame: markers not drawn (ridden mount) and where each of our markers is drawn.
     internal static readonly HashSet<Entity> Hidden = new HashSet<Entity>();
+    internal static readonly Dictionary<Entity, float3> Display = new Dictionary<Entity, float3>();
+
+    // The game's own localized texts: the item name term (as PlayerController.GetObjectName builds it, mod objects
+    // included) and the mount command button texts.
+    internal static TextAndFormatFields TypeText(int objectId)
+    {
+        var id = (ObjectID)objectId;
+        var name = id.ToString();
+        if (API.Authoring.ObjectProperties.TryGetPropertyString(id, "name", out var modName)) name = modName;
+        return new TextAndFormatFields { text = "Items/" + name };
+    }
+
+    internal static TextAndFormatFields ModeText(int mode)
+    {
+        switch ((CommandedMountState)mode)
+        {
+            case CommandedMountState.Stay: return new TextAndFormatFields { text = "toggleMountStateStay" };
+            case CommandedMountState.Follow: return new TextAndFormatFields { text = "toggleMountStateFollow" };
+            default: return new TextAndFormatFields { text = "toggleMountStateOff" };
+        }
+    }
 
     internal static bool IsOurs(Entity entity, out EntityManager em)
     {
@@ -107,7 +130,29 @@ internal static class MountMarkerClient
     }
 }
 
-// Point the marker at its owner so the vanilla color code tints it.
+// The map reads every marker position here: ours are moved from the far-away wire position to the real one.
+[HarmonyPatch(typeof(MapUI), "UpdateMarkerEntityPositions")]
+public static class MountMarkerPositionPatch
+{
+    [HarmonyPrefix]
+    public static void Prefix(NativeArray<Entity> entities, NativeArray<LocalTransform> transforms)
+    {
+        try
+        {
+            if (MountMarkerClient.Display.Count == 0) return;
+            for (int i = 0; i < entities.Length; i++)
+            {
+                if (!MountMarkerClient.Display.TryGetValue(entities[i], out var pos)) continue;
+                var t = transforms[i];
+                t.Position = pos;
+                transforms[i] = t;
+            }
+        }
+        catch (Exception) { }
+    }
+}
+
+// Point the marker at its owner so the vanilla color code tints it (no owner: the game would use the local player's color).
 [HarmonyPatch(typeof(MapMarkerUIElement), "LateUpdate")]
 public static class MountMarkerOwnerPatch
 {
@@ -133,7 +178,7 @@ public static class MountMarkerTitlePatch
         {
             if (!MountMarkerClient.IsOurs(__instance.mapMarkerEntity, out var em)) return;
             if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(__instance.mapMarkerEntity).Value.ToString(), out var objectId, out _, out _, out _, out var name)) return;
-            __result = new TextAndFormatFields { text = string.IsNullOrEmpty(name) ? MountMarkerShared.DisplayType(objectId) : name, dontLocalize = true };
+            __result = string.IsNullOrEmpty(name) ? MountMarkerClient.TypeText(objectId) : new TextAndFormatFields { text = name, dontLocalize = true };
         }
         catch (Exception) { }
     }
@@ -148,12 +193,11 @@ public static class MountMarkerDescriptionPatch
         try
         {
             if (!MountMarkerClient.IsOurs(__instance.mapMarkerEntity, out var em)) return;
-            if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(__instance.mapMarkerEntity).Value.ToString(), out var objectId, out var mode, out _, out _, out _)) return;
-            __result = new List<TextAndFormatFields>
-            {
-                new TextAndFormatFields { text = "Type: " + MountMarkerShared.DisplayType(objectId), dontLocalize = true },
-                new TextAndFormatFields { text = "Mode: " + MountMarkerShared.DisplayMode(mode), dontLocalize = true }
-            };
+            if (!MountMarkerShared.TryDecodeName(em.GetComponentData<NameCD>(__instance.mapMarkerEntity).Value.ToString(), out var objectId, out var mode, out _, out _, out var name)) return;
+            // Unnamed mounts already show their type as the title.
+            __result = new List<TextAndFormatFields>();
+            if (!string.IsNullOrEmpty(name)) __result.Add(MountMarkerClient.TypeText(objectId));
+            __result.Add(MountMarkerClient.ModeText(mode));
         }
         catch (Exception) { }
     }
@@ -174,9 +218,9 @@ public static class MountMarkerCreatePatch
     }
 }
 
-// Draw mount dots smaller than player dots so the two are easy to tell apart.
+// Mount dots are drawn smaller than player dots, gray when the owner is offline, and not at all when hidden.
 [HarmonyPatch(typeof(MapMarkerUIElement), "LateUpdate")]
-public static class MountMarkerSizePatch
+public static class MountMarkerLookPatch
 {
     private const float Scale = 0.7f;
 
@@ -185,9 +229,13 @@ public static class MountMarkerSizePatch
     {
         try
         {
-            if (!MountMarkerClient.IsOurs(__instance.mapMarkerEntity, out _)) return;
-            var s = MountMarkerClient.Hidden.Contains(__instance.mapMarkerEntity) ? 0f : Scale;
-            __instance.transform.localScale = new Vector3(s, s, 1f);
+            var entity = __instance.mapMarkerEntity;
+            if (MountMarkerClient.Hidden.Contains(entity)) { __instance.transform.localScale = new Vector3(0f, 0f, 1f); return; }
+            if (!MountMarkerClient.IsOurs(entity, out _)) return;
+            __instance.transform.localScale = new Vector3(Scale, Scale, 1f);
+            if (__instance.player != null) return;
+            if (__instance.colorIcon != null) __instance.colorIcon.color = MountMarkerClient.OfflineOwnerColor;
+            if (__instance.miniMapColorIcon != null) __instance.miniMapColorIcon.color = MountMarkerClient.OfflineOwnerColor;
         }
         catch (Exception) { }
     }

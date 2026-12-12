@@ -17,7 +17,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
     private const float PlayerNearSq = 40f * 40f;    // players this close load every mount, so a missing mount is really gone
     private const int StaleTicks = 120;              // ~30 s of being unmatched near a player before a marker is destroyed
 
-    private struct MountInfo { public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched, Loaded; }
+    private struct MountInfo { public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched, Loaded; public Entity Entity; }
     private struct MarkerInfo { public Entity Entity; public float3 Pos; public long Lo, Hi; public int ObjectId, Mode; public string Name; public bool Matched; }
     private struct Pair { public int Mount, Marker; public float D2; }
 
@@ -25,6 +25,8 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
     private double _nextRun, _nextStatus;
     private readonly Dictionary<Entity, int> _unmatchedTicks = new Dictionary<Entity, int>();
     private bool _failedLogged;
+    // Which marker belongs to which mount entity, to notice a mount being picked up or dying.
+    private readonly Dictionary<Entity, Entity> _markerOfMount = new Dictionary<Entity, Entity>();
 
     protected override void OnCreate()
     {
@@ -91,7 +93,7 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
                 if (lo == 0 && hi == 0) continue;
                 mounts.Add(new MountInfo
                 {
-                    Pos = em.GetComponentData<LocalTransform>(e).Position,
+                    Entity = e, Pos = em.GetComponentData<LocalTransform>(e).Position,
                     Lo = lo, Hi = hi, Loaded = !em.HasComponent<Disabled>(e),
                     ObjectId = (int)em.GetComponentData<ObjectDataCD>(e).objectID,
                     Mode = em.HasComponent<MountCommandStateCD>(e) ? (int)em.GetComponentData<MountCommandStateCD>(e).commandedMountState : 0,
@@ -117,6 +119,28 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
             }
         }
 
+        var players = new List<float3>();
+        using (var pt = _playerQuery.ToComponentDataArray<LocalTransform>(Allocator.Temp))
+            foreach (var t in pt) players.Add(t.Position);
+
+        var ecb = CreateCommandBuffer();
+
+        // A mount that vanishes next to a player was not unloaded: it was picked up, stored or died.
+        var alive = new HashSet<Entity>();
+        foreach (var m in mounts) alive.Add(m.Entity);
+        var gone = new List<Entity>();
+        foreach (var kv in _markerOfMount) if (!alive.Contains(kv.Key)) gone.Add(kv.Key);
+        foreach (var mount in gone)
+        {
+            var marker = _markerOfMount[mount];
+            _markerOfMount.Remove(mount);
+            int j = markers.FindIndex(x => x.Entity == marker);
+            if (j < 0 || !IsNear(players, markers[j].Pos)) continue;
+            ecb.DestroyEntity(marker);
+            Debug.Log(ShowMountsOnMapMod.Tag + $"removed marker of a {MountMarkerShared.DisplayType(markers[j].ObjectId)} that is gone");
+            markers.RemoveAt(j);
+        }
+
         // Greedy nearest-first matching (same owner and type). A loaded mount may claim a marker at any distance.
         var pairs = new List<Pair>();
         for (int i = 0; i < mounts.Count; i++)
@@ -134,10 +158,9 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
             if (m.Matched || k.Matched) continue;
             m.Matched = true; k.Matched = true;
             mounts[p.Mount] = m; markers[p.Marker] = k;
+            _markerOfMount[m.Entity] = k.Entity;
             UpdateMarker(em, k, m);
         }
-
-        var ecb = CreateCommandBuffer();
 
         // Mounts without a marker get one.
         for (int i = 0; i < mounts.Count; i++)
@@ -151,17 +174,11 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
         }
 
         // Markers without a mount: keep (mount is unloaded) unless a player is next to it and still no mount shows up.
-        var players = new List<float3>();
-        using (var pt = _playerQuery.ToComponentDataArray<LocalTransform>(Allocator.Temp))
-            foreach (var t in pt) players.Add(t.Position);
-
         for (int j = 0; j < markers.Count; j++)
         {
             var k = markers[j];
             if (k.Matched) { _unmatchedTicks.Remove(k.Entity); continue; }
-            bool playerNear = false;
-            foreach (var pp in players) if (Dist2(pp, k.Pos) <= PlayerNearSq) { playerNear = true; break; }
-            if (!playerNear) { _unmatchedTicks.Remove(k.Entity); continue; }
+            if (!IsNear(players, k.Pos)) { _unmatchedTicks.Remove(k.Entity); continue; }
             _unmatchedTicks.TryGetValue(k.Entity, out var n);
             if (++n >= StaleTicks)
             {
@@ -183,6 +200,12 @@ public partial class MountMarkerServerSystem : PugSimulationSystemBase
         }
         if (m.Mode != k.Mode || m.Name != k.Name)
             em.SetComponentData(k.Entity, new NameCD { Value = MountMarkerShared.EncodeName(m.ObjectId, m.Mode, m.Name) });
+    }
+
+    private static bool IsNear(List<float3> players, float3 pos)
+    {
+        foreach (var p in players) if (Dist2(p, pos) <= PlayerNearSq) return true;
+        return false;
     }
 
     private static float Dist2(float3 a, float3 b)
